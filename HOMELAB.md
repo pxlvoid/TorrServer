@@ -56,7 +56,11 @@
   выбранная дорожка идёт **первой среди аудиодорожек** и единственной имеет `FlagDefault=1` (у остальных
   `FlagDefault=0`, `CRC-32` при наличии пересчитывается). Все дорожки остаются валидными аудиодорожками, общий
   размер `Tracks` (включая соседний `Void`) не меняется, поэтому смещения, Cues и Range-запросы прежние: перемотка
-  работает, а строгие демуксеры (Samsung Tizen, LG webOS, GStreamer, FFmpeg) принимают файл без ошибок. Выбор — на торрент, списком по приоритету:
+  работает, а строгие демуксеры (Samsung Tizen, LG webOS, GStreamer, FFmpeg) принимают файл без ошибок. Если на
+  Smart TV / в браузере (Samsung Tizen, LG webOS, настольные браузеры) выбранная или основная дорожка в кодеке
+  `DTS`, `TrueHD` или `MLP` (которые Samsung TV не декодирует), `homelab_transcode.go` на лету перекодирует через
+  `ffmpeg` только эту аудиодорожку в `AC-3` 640 кбит/с (48 кГц, до 5.1), оставляя видео без перекодировки
+  (`-c:v copy`, 4K HDR/DV сохраняется). Выбор — на торрент, списком по приоритету:
   у сериала озвучка бывает разной (1–3 серии LostFilm, дальше HDRezka) — каждая серия берёт первую дорожку из списка,
   которая в ней есть (названия сравниваются мягко: «LostFilm» = «LostFilm.TV»), а если ни одной — любую на языке
   первой; нет и такой — серия отдаётся как есть. В окне торрента видно, что будет играть в каждой серии.
@@ -152,7 +156,7 @@ force-push не нужен).
 | Предзагрузка по скорости роя | `server/torr/homelab_preload.go` |
 | «Скачать на диск»: очередь загрузок | `server/torr/homelab_download.go`, со стороны кэша — `torrstor/homelab_download.go` |
 | Серии на диске («4/8») | `server/torr/homelab_episodes.go` |
-| Аудиодорожка для плееров: разбор mkv, подмена байт в потоке | `server/torr/homelab_audio.go` |
+| Аудиодорожка для плееров: разбор mkv, перестановка `Tracks`, транскод DTS/TrueHD → AC-3 | `server/torr/homelab_audio.go`, `server/torr/homelab_transcode.go` |
 | Кто смотрит (клиенты потока, скорость) | `server/torr/homelab_streams.go` |
 | Уведомления ntfy | `server/torr/storage/torrstor/homelab_ntfy.go` (шлют загрузки и уборщик) |
 | Тесты | `server/torr/storage/torrstor/homelab_test.go`, `server/torr/homelab_*_test.go`, `server/settings/homelab_test.go` |
@@ -170,7 +174,7 @@ force-push не нужен).
 | `server/server.go` | 1 | `cleanCache` при старте не трогает постоянный кэш |
 | `server/torr/apihelper.go` | 3 | `RemTorrent` не удаляет постоянный кэш; `hlOnRemove` — снять загрузку, забыть дорожки |
 | `server/torr/preload.go` | 2 | `HomelabPreloadStart`: диапазоны предзагрузки считаются в `Filled` (иначе у Лампы 0% навсегда); `hlPreloadStop` — оборвать набор, когда буфера хватит |
-| `server/torr/stream.go` | 1 | `http.ServeContent` отдаёт `hlStreamReader` — mkv с одной выбранной аудиодорожкой и учёт клиентов |
+| `server/torr/stream.go` | 1 | `hlServeStream` — перестановка аудиодорожек mkv, транскод DTS/TrueHD → AC-3 для ТВ/браузеров и учёт клиентов |
 | `server/web/api/route.go` | 1 | `homelabRoutes(authorized)` |
 | `web/src/components/App/Sidebar.jsx` | 2 | импорт и пункт меню «Кэш на диске» |
 | `web/src/components/RemoveAll.jsx` | 3 | импорт, галочка «Также очистить кэш на диске», вызов через `homelabRemoveAll` |
