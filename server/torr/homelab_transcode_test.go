@@ -94,3 +94,45 @@ func TestHomelabIsInternalRequest(t *testing.T) {
 		t.Fatal("Lavf request must be internal")
 	}
 }
+
+func TestHomelabParseByteRange(t *testing.T) {
+	const total = int64(1000)
+	cases := []struct {
+		hdr             string
+		start, end      int64
+		hasRange, valid bool
+	}{
+		{"", 0, 999, false, true},
+		{"bytes=0-", 0, 999, true, true},
+		{"bytes=100-200", 100, 200, true, true},
+		{"bytes=100-5000", 100, 999, true, true},
+		{"bytes=-100", 900, 999, true, true},
+		{"bytes=-5000", 0, 999, true, true},
+		{"bytes=1000-", 0, 0, true, false},
+		{"bytes=500-400", 0, 0, true, false},
+		{"items=0-10", 0, 0, true, false},
+	}
+	for _, c := range cases {
+		s, e, hr, ok := hlParseByteRange(c.hdr, total)
+		if s != c.start || e != c.end || hr != c.hasRange || ok != c.valid {
+			t.Fatalf("range %q: got (%d,%d,%v,%v), want (%d,%d,%v,%v)", c.hdr, s, e, hr, ok, c.start, c.end, c.hasRange, c.valid)
+		}
+	}
+}
+
+func TestHomelabWriteVoidPadding(t *testing.T) {
+	for _, n := range []int64{1, 2, 5, 9, 128, 129, 70000} {
+		rec := httptest.NewRecorder()
+		hlWriteVoidPadding(rec, n)
+		got := rec.Body.Bytes()
+		if int64(len(got)) != n {
+			t.Fatalf("n=%d: wrote %d bytes", n, len(got))
+		}
+		if n >= 2 {
+			el, ok := hlBufElem(got, 0)
+			if !ok || el.id != mkvVoid || int64(el.next) != n {
+				t.Fatalf("n=%d: invalid Void element %+v (ok=%v)", n, el, ok)
+			}
+		}
+	}
+}
