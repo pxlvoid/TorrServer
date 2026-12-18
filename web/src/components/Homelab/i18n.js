@@ -131,9 +131,9 @@ const en = {
     AudioOwnCount_plural: 'Own track in {{count}} episodes',
     AudioOwnReset: 'Reset',
     AudioHelpOff:
-      'Players get every track and usually play the first one. Choose a track to hide the others from them.',
+      'Players get every track and usually play the first one. Choose a track to move it first and mark it as default.',
     AudioHelpOn:
-      'Players (Lampa, VLC, “Open link”) see only the chosen track. Seeking works as usual. Restart playback to apply.',
+      'The chosen track is served first and marked default — players (Lampa, VLC, “Open link”) pick it right away. Seeking works as usual. Restart playback to apply.',
     WipeClearCache: 'Also clear the disk cache: {{size}}',
     NtfyTitle: 'ntfy notifications',
     NtfyOff: 'off',
@@ -372,9 +372,10 @@ const ru = {
     AudioOwnCount_1: 'Своя дорожка в {{count}} сериях',
     AudioOwnCount_2: 'Своя дорожка в {{count}} сериях',
     AudioOwnReset: 'Сбросить',
-    AudioHelpOff: 'Плеер получает все дорожки и обычно играет первую. Выберите дорожку — остальные от плеера скроются.',
+    AudioHelpOff:
+      'Плеер получает все дорожки и обычно играет первую. Выберите дорожку — она станет первой и основной.',
     AudioHelpOn:
-      'Плееры (Лампа, VLC, «Открыть») видят только выбранную дорожку. Перемотка работает как обычно. Чтобы применилось, перезапустите воспроизведение.',
+      'Выбранная дорожка отдаётся первой и по умолчанию — плееры (Лампа, VLC, «Открыть») включают её сразу. Перемотка работает как обычно. Чтобы применилось, перезапустите воспроизведение.',
     WipeClearCache: 'Также очистить кэш на диске: {{size}}',
     NtfyTitle: 'Уведомления ntfy',
     NtfyOff: 'выключены',

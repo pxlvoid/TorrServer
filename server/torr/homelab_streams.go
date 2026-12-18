@@ -29,7 +29,7 @@ const (
 )
 
 // hlStreamReader — hook in Torrent.Stream: the reader the file is served through. It counts what the client gets
-// and, with an audio track chosen (homelab_audio.go), hides the other audio tracks.
+// and, with an audio track chosen (homelab_audio.go), moves that track first and marks it as default.
 func hlStreamReader(t *Torrent, file *torrent.File, r io.ReadSeeker, req *http.Request, resp http.ResponseWriter) io.ReadSeeker {
 	patches := hlAudioPatches(t, file, r, resp)
 	s := hlStreamOpen(req, t, file)

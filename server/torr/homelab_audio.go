@@ -1,21 +1,21 @@
 package torr
 
-// homelab: one audio track for players (pxlvoid/TorrServer fork, see HOMELAB.md).
+// homelab: preferred audio track for players (pxlvoid/TorrServer fork, see HOMELAB.md).
 //
-// The Lampa player (HTML5 video: Chromium / FFmpeg on Android TV) plays the first or the default audio track
-// of an MKV and can not switch. For a torrent tracks can be chosen in order of preference (a series may have
-// LostFilm in the first episodes and HDRezka in the rest): each episode serves the first of them it has, or a
-// track in the same language, and the stream hides the other audio tracks:
-// in the MKV header their TrackType is rewritten to "control" (0x20), which demuxers skip — FFmpeg ignores
-// the blocks of such tracks — and FlagDefault is moved to the chosen track where the element exists.
-// Only bytes of existing values change, never the size of anything: offsets, Cues and range requests stay as
-// they are, so seeking works as before. Hooked into Torrent.Stream (the file is served through hlStreamReader,
-// homelab_streams.go).
+// Simple players (HTML5 video, Smart TV AVPlay in Lampa) start with the first or default audio track of an MKV.
+// For a torrent tracks can be chosen in order of preference (a series may have LostFilm in the first episodes
+// and HDRezka in the rest): each episode picks the first of them it has, or a track in the same language, and
+// the stream rewrites the MKV Tracks element so the chosen audio TrackEntry is first among audio tracks and the
+// only one with FlagDefault=1 (clearing FlagDefault on the rest and updating any CRC-32). All tracks stay valid
+// Matroska audio tracks, and the total byte span of Tracks (plus any trailing Void padding) never changes:
+// offsets, Cues and range requests stay as they are, so seeking works as before. Hooked into Torrent.Stream
+// (the file is served through hlStreamReader, homelab_streams.go).
 
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"net/http"
@@ -45,7 +45,9 @@ const (
 	mkvTrackEntry   = 0xAE
 	mkvTrackNumber  = 0xD7
 	mkvTrackType    = 0x83
+	mkvFlagEnabled  = 0xB9
 	mkvFlagDefault  = 0x88
+	mkvFlagForced   = 0x55AA
 	mkvName         = 0x536E
 	mkvLanguage     = 0x22B59C
 	mkvLanguageBCP  = 0x22B59D
@@ -54,12 +56,14 @@ const (
 	mkvInfo         = 0x1549A966
 	mkvTimecodeScal = 0x2AD7B1
 	mkvDuration     = 0x4489
+	mkvVoid         = 0xEC
+	mkvCRC32        = 0xBF
 
-	mkvTypeAudio   = 2
-	mkvTypeControl = 0x20 // not audio, video or subtitles: players skip the track
+	mkvTypeAudio = 2
 
 	hlHeadWindow  = 256 << 10 // the header is read in windows of this size…
 	hlHeadLimit   = 16 << 20  // …and Tracks is looked for no further than this
+	hlTracksLimit = 1 << 20   // safety cap on raw Tracks bytes kept in memory
 	hlHeadTimeout = 30 * time.Second
 )
 
@@ -79,13 +83,28 @@ type HomelabAudioTrack struct {
 	Codec   string `json:"codec"`
 	Default bool   `json:"default"`
 
-	typeOff, defOff int64 // value offsets in the file
-	typeLen, defLen int   // defLen 0 — the file has no FlagDefault element (default is 1)
+	hasDef  bool // true if the TrackEntry contains an explicit FlagDefault element
+	enabled bool // Matroska default is true
+	forced  bool // Matroska default is false
+}
+
+type hlTracksChild struct {
+	id       uint64
+	start    int // offset within hlMkvHeader.tracksBody
+	end      int
+	audioIdx int // index in hlMkvHeader.tracks, or -1 for non-audio children
 }
 
 type hlMkvHeader struct {
 	tracks   []HomelabAudioTrack
 	duration float64 // seconds, 0 — unknown (who is watching shows the time with it, homelab_streams.go)
+
+	tracksOff     int64
+	tracksIDLen   int
+	tracksSizeLen int
+	tracksBody    []byte
+	children      []hlTracksChild
+	nextVoidLen   int // total byte size of an adjacent sibling Void right after Tracks, 0 if none
 }
 
 // hlPatch — bytes replacing the file content at off.
@@ -101,8 +120,9 @@ func hlIsMkv(path string) bool {
 	return strings.HasSuffix(p, ".mkv") || strings.HasSuffix(p, ".webm")
 }
 
-// hlAudioPatches — with an audio track chosen for the torrent, the patches of this MKV that hide the other audio
-// tracks (the ETag of the response changes with them); nil otherwise. Leaves r at the start of the file.
+// hlAudioPatches — with an audio track chosen for the torrent, the patches of this MKV that move the chosen
+// audio track first and mark it as default (the ETag of the response changes with them); nil otherwise.
+// Leaves r at the start of the file.
 func hlAudioPatches(t *Torrent, file *torrent.File, r io.ReadSeeker, resp http.ResponseWriter) []hlPatch {
 	choice, ok := settings.GetHomelabAudio(t.Hash().HexString())
 	if !ok || !hlIsMkv(file.Path()) {
@@ -118,7 +138,7 @@ func hlAudioPatches(t *Torrent, file *torrent.File, r io.ReadSeeker, resp http.R
 	}
 	// another content than the plain file: its own ETag, so nothing mixes them up in a cache
 	if etag := resp.Header().Get("ETag"); etag != "" {
-		resp.Header().Set("ETag", httptoo.EncodeQuotedString(fmt.Sprintf("%s-a%d", strings.Trim(etag, `"`), chosen)))
+		resp.Header().Set("ETag", httptoo.EncodeQuotedString(fmt.Sprintf("%s-r%d", strings.Trim(etag, `"`), chosen)))
 	}
 	return patches
 }
@@ -298,25 +318,185 @@ func (h *hlMkvHeader) pick(c settings.HomelabAudioChoice, path string) (int, str
 	return -1, ""
 }
 
-// patches hiding every audio track but the chosen one; chosen — its track number.
+// patches moving the chosen audio track first inside Tracks and setting FlagDefault=1 only on it;
+// chosen — its track number. All tracks remain valid Matroska audio tracks, and the total byte span
+// (Tracks, or Tracks + adjacent Void) never changes so every file offset after it stays identical.
 func (h *hlMkvHeader) patches(c settings.HomelabAudioChoice, path string) (patches []hlPatch, chosen int) {
 	keep, _ := h.pick(c, path)
-	if keep < 0 || len(h.tracks) < 2 {
+	if keep < 0 || len(h.tracks) < 2 || len(h.tracksBody) == 0 {
 		return nil, 0
 	}
-	for i, a := range h.tracks {
-		if i == keep {
-			if a.defLen > 0 {
-				patches = append(patches, hlPatch{a.defOff, hlUint(1, a.defLen)})
+	alreadyFirstAndDefault := keep == 0 && h.tracks[0].Default && h.tracks[0].enabled
+	if alreadyFirstAndDefault {
+		for i := 1; i < len(h.tracks); i++ {
+			if h.tracks[i].Default || h.tracks[i].forced {
+				alreadyFirstAndDefault = false
+				break
 			}
-			continue
-		}
-		patches = append(patches, hlPatch{a.typeOff, hlUint(mkvTypeControl, a.typeLen)})
-		if a.defLen > 0 {
-			patches = append(patches, hlPatch{a.defOff, hlUint(0, a.defLen)})
 		}
 	}
-	return patches, h.tracks[keep].Number
+	if alreadyFirstAndDefault {
+		return nil, 0
+	}
+	if p, ok := h.buildTracksPatch(keep, true); ok {
+		return p, h.tracks[keep].Number
+	}
+	if p, ok := h.buildTracksPatch(keep, false); ok {
+		return p, h.tracks[keep].Number
+	}
+	return nil, 0
+}
+
+// buildTracksPatch rewrites Tracks so audio track keep is first among audio tracks and FlagDefault=1 only on it.
+// When addDefault is true, non-chosen audio tracks that omit FlagDefault get an explicit FlagDefault=0 element
+// (using space freed by omitting FlagDefault on keep, internal Voids, or an adjacent sibling Void after Tracks).
+// When addDefault is false, no bytes are added so it always fits within the original Tracks size.
+func (h *hlMkvHeader) buildTracksPatch(keep int, addDefault bool) ([]hlPatch, bool) {
+	needAdd := 0
+	if addDefault {
+		for i, a := range h.tracks {
+			if i != keep && !a.hasDef {
+				needAdd++
+			}
+		}
+	}
+	// If another audio track needs an explicit FlagDefault=0 (+3B), omit FlagDefault on keep (omitted = 1 in spec)
+	// so the -3B and +3B cancel out in the common mkvmerge layout.
+	removeKeepDef := needAdd > 0 && h.tracks[keep].hasDef
+
+	audioRaw := make([][]byte, len(h.tracks))
+	for _, ch := range h.children {
+		if ch.audioIdx < 0 {
+			continue
+		}
+		i := ch.audioIdx
+		raw, ok := hlRewriteTrackEntry(h.tracksBody[ch.start:ch.end], i == keep, removeKeepDef && i == keep, addDefault)
+		if !ok {
+			return nil, false
+		}
+		audioRaw[i] = raw
+	}
+
+	// Audio TrackEntries in the new order: chosen first, the rest in their original relative order.
+	orderedAudio := make([][]byte, 0, len(h.tracks))
+	orderedAudio = append(orderedAudio, audioRaw[keep])
+	for i := range h.tracks {
+		if i != keep {
+			orderedAudio = append(orderedAudio, audioRaw[i])
+		}
+	}
+
+	// Assemble children of Tracks: keep all non-audio, non-Void children (including CRC-32) in place,
+	// and fill the audio slots in the new order. Any internal Voids are dropped and recreated at the exact padding needed.
+	parts := make([][]byte, 0, len(h.children)+1)
+	firstAudioPart := -1
+	ai := 0
+	newBodyLen := 0
+	for _, ch := range h.children {
+		if ch.id == mkvVoid {
+			continue
+		}
+		var part []byte
+		if ch.audioIdx >= 0 {
+			if firstAudioPart < 0 {
+				firstAudioPart = len(parts)
+			}
+			part = orderedAudio[ai]
+			ai++
+		} else {
+			part = h.tracksBody[ch.start:ch.end]
+		}
+		parts = append(parts, part)
+		newBodyLen += len(part)
+	}
+	if ai != len(orderedAudio) {
+		return nil, false
+	}
+
+	oldBodyLen := len(h.tracksBody)
+	diff := newBodyLen - oldBodyLen
+
+	if diff < 0 {
+		pad := -diff
+		if pad == 1 {
+			if firstAudioPart < 0 {
+				return nil, false
+			}
+			widened, ok := hlWidenElem(parts[firstAudioPart])
+			if !ok {
+				return nil, false
+			}
+			parts[firstAudioPart] = widened
+			newBodyLen++
+			pad = 0
+		}
+		if pad >= 2 {
+			v, ok := hlMakeVoid(pad)
+			if !ok {
+				return nil, false
+			}
+			parts = append(parts, v)
+			newBodyLen += pad
+		}
+		diff = 0
+	}
+
+	assembleBody := func() []byte {
+		body := make([]byte, 0, newBodyLen)
+		for _, p := range parts {
+			body = append(body, p...)
+		}
+		hlUpdateCRC32(body)
+		return body
+	}
+
+	if diff == 0 {
+		body := assembleBody()
+		return []hlPatch{{off: h.tracksOff + int64(h.tracksIDLen+h.tracksSizeLen), data: body}}, true
+	}
+
+	// diff > 0: absorb growth from an adjacent sibling Void right after Tracks, keeping every offset after it unchanged.
+	if h.nextVoidLen <= 0 {
+		return nil, false
+	}
+	newSizeLen := h.tracksSizeLen
+	if uint64(newBodyLen) >= (uint64(1)<<(7*uint(newSizeLen)))-1 {
+		newSizeLen = hlMinVintWidth(uint64(newBodyLen))
+	}
+	if newSizeLen == 0 {
+		return nil, false
+	}
+	totalGrow := (newSizeLen - h.tracksSizeLen) + diff
+	remVoid := h.nextVoidLen - totalGrow
+	if remVoid == 1 && newSizeLen < 8 {
+		newSizeLen++
+		remVoid = 0
+	}
+	if remVoid < 0 || remVoid == 1 {
+		return nil, false
+	}
+	encSize, ok := hlEncodeVint(uint64(newBodyLen), newSizeLen)
+	if !ok {
+		return nil, false
+	}
+	var tailVoid []byte
+	if remVoid >= 2 {
+		tailVoid, ok = hlMakeVoid(remVoid)
+		if !ok {
+			return nil, false
+		}
+	}
+	body := assembleBody()
+	totalSpan := h.tracksIDLen + h.tracksSizeLen + oldBodyLen + h.nextVoidLen
+	out := make([]byte, 0, totalSpan)
+	out = append(out, 0x16, 0x54, 0xAE, 0x6B)
+	out = append(out, encSize...)
+	out = append(out, body...)
+	out = append(out, tailVoid...)
+	if len(out) != totalSpan {
+		return nil, false
+	}
+	return []hlPatch{{off: h.tracksOff, data: out}}, true
 }
 
 func hlUint(v uint64, n int) []byte {
@@ -326,6 +506,200 @@ func hlUint(v uint64, n int) []byte {
 		v >>= 8
 	}
 	return buf
+}
+
+func hlBufUint(b []byte) uint64 {
+	var v uint64
+	for _, c := range b {
+		v = v<<8 | uint64(c)
+	}
+	return v
+}
+
+func hlMinVintWidth(v uint64) int {
+	for w := 1; w <= 8; w++ {
+		if v < (uint64(1)<<(7*uint(w)))-1 {
+			return w
+		}
+	}
+	return 0
+}
+
+func hlEncodeVint(v uint64, w int) ([]byte, bool) {
+	if w < 1 || w > 8 || v >= (uint64(1)<<(7*uint(w)))-1 {
+		return nil, false
+	}
+	buf := make([]byte, w)
+	for i := w - 1; i >= 0; i-- {
+		buf[i] = byte(v)
+		v >>= 8
+	}
+	buf[0] |= byte(0x80 >> (w - 1))
+	return buf, true
+}
+
+func hlMakeVoid(total int) ([]byte, bool) {
+	if total < 2 {
+		return nil, false
+	}
+	for w := 1; w <= 8; w++ {
+		payload := total - 1 - w
+		if payload < 0 {
+			return nil, false
+		}
+		if enc, ok := hlEncodeVint(uint64(payload), w); ok {
+			out := make([]byte, total)
+			out[0] = mkvVoid
+			copy(out[1:], enc)
+			return out, true
+		}
+	}
+	return nil, false
+}
+
+type hlBufEl struct {
+	id      uint64
+	idLen   int
+	sizeLen int
+	data    int
+	size    int
+	next    int
+	unknown bool
+}
+
+func hlBufVint(b []byte, off int, keepMarker bool) (v uint64, n int, ok bool) {
+	if off < 0 || off >= len(b) {
+		return 0, 0, false
+	}
+	n = 1
+	for mask := byte(0x80); n <= 8 && b[off]&mask == 0; mask >>= 1 {
+		n++
+	}
+	if n > 8 || off+n > len(b) {
+		return 0, 0, false
+	}
+	v = uint64(b[off])
+	if !keepMarker {
+		v &= uint64(0xFF >> n)
+	}
+	for _, c := range b[off+1 : off+n] {
+		v = v<<8 | uint64(c)
+	}
+	return v, n, true
+}
+
+func hlBufElem(b []byte, off int) (hlBufEl, bool) {
+	id, idLen, ok := hlBufVint(b, off, true)
+	if !ok {
+		return hlBufEl{}, false
+	}
+	size, sizeLen, ok := hlBufVint(b, off+idLen, false)
+	if !ok {
+		return hlBufEl{}, false
+	}
+	e := hlBufEl{id: id, idLen: idLen, sizeLen: sizeLen, data: off + idLen + sizeLen}
+	if size == 1<<(7*uint(sizeLen))-1 {
+		e.size, e.unknown = -1, true
+		return e, true
+	}
+	if size > uint64(len(b)-e.data) {
+		return hlBufEl{}, false
+	}
+	e.size = int(size)
+	e.next = e.data + e.size
+	return e, true
+}
+
+// hlUpdateCRC32 recomputes any EBML CRC-32 (0xBF, IEEE 802.3 little-endian) child element of a master element body.
+func hlUpdateCRC32(body []byte) {
+	for off := 0; off < len(body); {
+		e, ok := hlBufElem(body, off)
+		if !ok || e.unknown {
+			return
+		}
+		if e.id == mkvCRC32 && e.size == 4 {
+			h := crc32.NewIEEE()
+			_, _ = h.Write(body[:off])
+			_, _ = h.Write(body[e.next:])
+			binary.LittleEndian.PutUint32(body[e.data:e.next], h.Sum32())
+			return
+		}
+		off = e.next
+	}
+}
+
+func hlRewriteTrackEntry(raw []byte, wantDefault, removeDefault, addDefault bool) ([]byte, bool) {
+	outer, ok := hlBufElem(raw, 0)
+	if !ok || outer.unknown || outer.id != mkvTrackEntry || outer.next != len(raw) {
+		return nil, false
+	}
+	body := append([]byte(nil), raw[outer.data:outer.next]...)
+	defStart, defData, defEnd := -1, -1, -1
+	for off := 0; off < len(body); {
+		e, ok := hlBufElem(body, off)
+		if !ok || e.unknown {
+			return nil, false
+		}
+		switch e.id {
+		case mkvFlagDefault:
+			defStart, defData, defEnd = off, e.data, e.next
+		case mkvFlagEnabled:
+			if wantDefault && e.size >= 1 && e.size <= 8 && hlBufUint(body[e.data:e.next]) == 0 {
+				copy(body[e.data:e.next], hlUint(1, e.size))
+			}
+		case mkvFlagForced:
+			if !wantDefault && e.size >= 1 && e.size <= 8 && hlBufUint(body[e.data:e.next]) != 0 {
+				copy(body[e.data:e.next], hlUint(0, e.size))
+			}
+		}
+		off = e.next
+	}
+	if wantDefault {
+		if defStart >= 0 {
+			if removeDefault {
+				body = append(body[:defStart], body[defEnd:]...)
+			} else {
+				copy(body[defData:defEnd], hlUint(1, defEnd-defData))
+			}
+		}
+	} else {
+		if defStart >= 0 {
+			copy(body[defData:defEnd], hlUint(0, defEnd-defData))
+		} else if addDefault {
+			body = append(body, mkvFlagDefault, 0x81, 0x00)
+		}
+	}
+	hlUpdateCRC32(body)
+
+	sizeLen := outer.sizeLen
+	if uint64(len(body)) >= (uint64(1)<<(7*uint(sizeLen)))-1 {
+		sizeLen = hlMinVintWidth(uint64(len(body)))
+	}
+	encSize, ok := hlEncodeVint(uint64(len(body)), sizeLen)
+	if !ok {
+		return nil, false
+	}
+	out := make([]byte, 0, outer.idLen+len(encSize)+len(body))
+	out = append(out, raw[:outer.idLen]...)
+	out = append(out, encSize...)
+	out = append(out, body...)
+	return out, true
+}
+
+func hlWidenElem(raw []byte) ([]byte, bool) {
+	outer, ok := hlBufElem(raw, 0)
+	if !ok || outer.unknown || outer.next != len(raw) || outer.sizeLen >= 8 {
+		return nil, false
+	}
+	encSize, ok := hlEncodeVint(uint64(outer.size), outer.sizeLen+1)
+	if !ok {
+		return nil, false
+	}
+	out := make([]byte, 0, len(raw)+1)
+	out = append(out, raw[:outer.idLen]...)
+	out = append(out, encSize...)
+	out = append(out, raw[outer.data:outer.next]...)
+	return out, true
 }
 
 // hlPatchReader serves the file with the patched bytes and counts what the client gets (homelab_streams.go).
@@ -360,11 +734,13 @@ func (p *hlPatchReader) Read(b []byte) (int, error) {
 func hlApply(buf []byte, off int64, patches []hlPatch) {
 	end := off + int64(len(buf))
 	for _, pt := range patches {
-		for i, v := range pt.data {
-			if at := pt.off + int64(i); at >= off && at < end {
-				buf[at-off] = v
-			}
+		ptEnd := pt.off + int64(len(pt.data))
+		if ptEnd <= off || pt.off >= end {
+			continue
 		}
+		start := max(off, pt.off)
+		stop := min(end, ptEnd)
+		copy(buf[start-off:stop-off], pt.data[start-pt.off:stop-pt.off])
 	}
 }
 
@@ -432,6 +808,8 @@ func (s *hlSource) vint(off int64, keepMarker bool) (v uint64, n int, err error)
 
 type hlElem struct {
 	id      uint64
+	idLen   int
+	sizeLen int
 	data    int64 // offset of the value
 	size    int64 // -1 — unknown size
 	next    int64 // offset after the element
@@ -447,7 +825,7 @@ func (s *hlSource) elem(off int64) (hlElem, error) {
 	if err != nil {
 		return hlElem{}, err
 	}
-	e := hlElem{id: id, data: off + int64(idLen+sizeLen), size: int64(size)}
+	e := hlElem{id: id, idLen: idLen, sizeLen: sizeLen, data: off + int64(idLen+sizeLen), size: int64(size)}
 	if size == 1<<(7*uint(sizeLen))-1 { // all ones: unknown size
 		e.size, e.unknown = -1, true
 	}
@@ -574,7 +952,44 @@ func hlParseMkv(r io.ReadSeeker) (*hlMkvHeader, error) {
 		}
 	}
 
-	hdr := &hlMkvHeader{duration: duration}
+	hdr := &hlMkvHeader{
+		duration:      duration,
+		tracksOff:     tracks,
+		tracksIDLen:   te.idLen,
+		tracksSizeLen: te.sizeLen,
+	}
+	if te.size > 0 && te.size <= hlTracksLimit {
+		rawBody, err := s.at(te.data, int(te.size))
+		if err != nil {
+			return nil, err
+		}
+		tracksBody := append([]byte(nil), rawBody...)
+		// Peek immediately after Tracks for a sibling Void (mkvmerge places 1-4 KB padding there).
+		if ve, err := s.elem(te.next); err == nil && ve.id == mkvVoid && !ve.unknown && ve.next > te.next && ve.next-te.next <= hlTracksLimit {
+			hdr.nextVoidLen = int(ve.next - te.next)
+		}
+		off := 0
+		for off < len(tracksBody) {
+			entry, ok := hlBufElem(tracksBody, off)
+			if !ok || entry.unknown {
+				break
+			}
+			audioIdx := -1
+			if entry.id == mkvTrackEntry {
+				if a, ok := hlParseAudioTrack(tracksBody[entry.data:entry.next]); ok {
+					a.Index = len(hdr.tracks)
+					audioIdx = a.Index
+					hdr.tracks = append(hdr.tracks, a)
+				}
+			}
+			hdr.children = append(hdr.children, hlTracksChild{id: entry.id, start: off, end: entry.next, audioIdx: audioIdx})
+			off = entry.next
+		}
+		if off == len(tracksBody) {
+			hdr.tracksBody = tracksBody
+		}
+		return hdr, nil
+	}
 	for off := te.data; off < te.next; {
 		entry, err := s.elem(off)
 		if err != nil {
@@ -634,9 +1049,71 @@ func (s *hlSource) seekTo(head hlElem, id uint64) (int64, bool) {
 	return 0, false
 }
 
-// track — an audio TrackEntry; ok=false for other tracks.
+// hlParseAudioTrack — an audio TrackEntry parsed from its body bytes; ok=false for other tracks.
+func hlParseAudioTrack(body []byte) (a HomelabAudioTrack, ok bool) {
+	a.Default = true
+	a.enabled = true
+	isAudio := false
+	lang, bcp := "eng", "" // eng — the Matroska default
+	for off := 0; off < len(body); {
+		e, ok := hlBufElem(body, off)
+		if !ok || e.unknown {
+			break
+		}
+		val := body[e.data:e.next]
+		switch e.id {
+		case mkvTrackNumber:
+			if e.size >= 1 && e.size <= 8 {
+				a.Number = int(hlBufUint(val))
+			}
+		case mkvTrackType:
+			if e.size < 1 || e.size > 8 {
+				return a, false
+			}
+			isAudio = hlBufUint(val) == mkvTypeAudio
+		case mkvFlagDefault:
+			if e.size >= 1 && e.size <= 8 {
+				a.Default = hlBufUint(val) != 0
+				a.hasDef = true
+			}
+		case mkvFlagEnabled:
+			if e.size >= 1 && e.size <= 8 {
+				a.enabled = hlBufUint(val) != 0
+			}
+		case mkvFlagForced:
+			if e.size >= 1 && e.size <= 8 {
+				a.forced = hlBufUint(val) != 0
+			}
+		case mkvName:
+			if e.size > 0 && e.size <= 4096 {
+				a.Name = strings.TrimRight(string(val), "\x00")
+			}
+		case mkvLanguage:
+			if e.size > 0 && e.size <= 4096 {
+				lang = strings.TrimRight(string(val), "\x00")
+			}
+		case mkvLanguageBCP:
+			if e.size > 0 && e.size <= 4096 {
+				bcp = strings.TrimRight(string(val), "\x00") // wins over the old Language element
+			}
+		case mkvCodecID:
+			if e.size > 0 && e.size <= 4096 {
+				a.Codec = strings.TrimPrefix(strings.TrimRight(string(val), "\x00"), "A_")
+			}
+		}
+		off = e.next
+	}
+	a.Lang = lang
+	if bcp != "" {
+		a.Lang = bcp
+	}
+	return a, isAudio
+}
+
+// track — an audio TrackEntry; ok=false for other tracks (used only if Tracks exceeds hlTracksLimit).
 func (s *hlSource) track(entry hlElem) (a HomelabAudioTrack, ok bool, err error) {
 	a.Default = true
+	a.enabled = true
 	isAudio := false
 	lang, bcp := "eng", "" // eng — the Matroska default
 	for off := entry.data; off < entry.next; {
@@ -657,12 +1134,19 @@ func (s *hlSource) track(entry hlElem) (a HomelabAudioTrack, ok bool, err error)
 				return a, false, nil
 			}
 			isAudio = v == mkvTypeAudio
-			a.typeOff, a.typeLen = e.data, int(e.size)
 		case mkvFlagDefault:
 			v, err := s.uintAt(e)
 			if err == nil {
 				a.Default = v != 0
-				a.defOff, a.defLen = e.data, int(e.size)
+				a.hasDef = true
+			}
+		case mkvFlagEnabled:
+			if v, err := s.uintAt(e); err == nil {
+				a.enabled = v != 0
+			}
+		case mkvFlagForced:
+			if v, err := s.uintAt(e); err == nil {
+				a.forced = v != 0
 			}
 		case mkvName:
 			a.Name = s.strAt(e)
@@ -679,5 +1163,5 @@ func (s *hlSource) track(entry hlElem) (a HomelabAudioTrack, ok bool, err error)
 	if bcp != "" {
 		a.Lang = bcp
 	}
-	return a, isAudio && a.typeLen > 0, nil
+	return a, isAudio, nil
 }

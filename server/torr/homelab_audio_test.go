@@ -1,12 +1,14 @@
 package torr
 
-// homelab: tests of one audio track for players (homelab_audio.go) on a synthetic MKV header.
+// homelab: tests of preferred audio track for players (homelab_audio.go) on synthetic MKV headers.
 
 import (
 	"bytes"
 	"encoding/binary"
+	"hash/crc32"
 	"io"
 	"math"
+	"sync"
 	"testing"
 
 	"server/settings"
@@ -36,11 +38,50 @@ var (
 	idNumber  = []byte{0xD7}
 	idType    = []byte{0x83}
 	idDefault = []byte{0x88}
+	idEnabled = []byte{0xB9}
+	idForced  = []byte{0x55, 0xAA}
+	idVoid    = []byte{0xEC}
+	idCRC32   = []byte{0xBF}
 	idName    = []byte{0x53, 0x6E}
 	idLang    = []byte{0x22, 0xB5, 0x9C}
 	idCodec   = []byte{0x86}
 	idCluster = []byte{0x1F, 0x43, 0xB6, 0x75}
 )
+
+func ebmlCRC32(children ...[]byte) []byte {
+	rest := bytes.Join(children, nil)
+	sum := make([]byte, 4)
+	binary.LittleEndian.PutUint32(sum, crc32.ChecksumIEEE(rest))
+	return append(ebml(idCRC32, sum), rest...)
+}
+
+func applyTestPatches(t *testing.T, file []byte, patches []hlPatch) []byte {
+	t.Helper()
+	// read in odd chunks after seeks, as http.ServeContent does
+	r := &hlPatchReader{ReadSeeker: bytes.NewReader(file), patches: patches}
+	if size, _ := r.Seek(0, io.SeekEnd); size != int64(len(file)) {
+		t.Fatalf("size: %d, want %d", size, len(file))
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	var out []byte
+	buf := make([]byte, 7)
+	for {
+		n, err := r.Read(buf)
+		out = append(out, buf[:n]...)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(out) != len(file) {
+		t.Fatalf("patched length %d, file %d", len(out), len(file))
+	}
+	return out
+}
 
 // Info with TimecodeScale 1 ms and Duration 6 000 000 ms as a float64: 100 minutes
 func testInfo() []byte {
@@ -75,16 +116,17 @@ func TestHomelabMkvTracks(t *testing.T) {
 		t.Fatalf("duration: %v, want 6000 s", hdr.duration)
 	}
 	a, b := hdr.tracks[0], hdr.tracks[1]
-	if a.Number != 2 || a.Name != "DVO - Кубик в Кубе" || a.Lang != "rus" || a.Codec != "AC3" || !a.Default || a.defLen != 0 {
+	if a.Number != 2 || a.Name != "DVO - Кубик в Кубе" || a.Lang != "rus" || a.Codec != "AC3" || !a.Default || a.hasDef {
 		t.Fatalf("first track: %+v", a)
 	}
-	if b.Number != 3 || b.Name != "Original" || b.Lang != "eng" || b.Default || b.defLen != 1 || b.Index != 1 {
+	if b.Number != 3 || b.Name != "Original" || b.Lang != "eng" || b.Default || !b.hasDef || b.Index != 1 {
 		t.Fatalf("second track: %+v", b)
 	}
 }
 
-// Choosing "Original": the other audio track becomes a control track, FlagDefault of the chosen is set;
-// the stream keeps its size and everything else byte for byte.
+// Choosing "Original": Original moves first among audio tracks with FlagDefault=1, and the previous default
+// gets FlagDefault=0; all audio tracks stay valid audio tracks, the file keeps its exact size, and every byte
+// outside Tracks (including the Cluster) stays identical.
 func TestHomelabMkvPatchedStream(t *testing.T) {
 	file := testMkv()
 	hdr, err := hlParseMkv(bytes.NewReader(file))
@@ -92,47 +134,199 @@ func TestHomelabMkvPatchedStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	patches, chosen := hdr.patches(settings.HomelabAudioChoice{Tracks: []settings.HomelabAudioPref{{Name: "Original", Lang: "eng"}}}, "e1.mkv")
-	if chosen != 3 || len(patches) != 2 {
+	if chosen != 3 || len(patches) != 1 {
 		t.Fatalf("chosen %d, patches %+v", chosen, patches)
 	}
 
-	// read in odd chunks after seeks, as http.ServeContent does
-	r := &hlPatchReader{ReadSeeker: bytes.NewReader(file), patches: patches}
-	if size, _ := r.Seek(0, io.SeekEnd); size != int64(len(file)) {
-		t.Fatalf("size: %d", size)
+	out := applyTestPatches(t, file, patches)
+
+	// Everything before Tracks and from the Cluster onward must be byte-for-byte unchanged.
+	clusterOff := bytes.Index(file, idCluster)
+	if !bytes.Equal(out[:hdr.tracksOff], file[:hdr.tracksOff]) {
+		t.Fatal("bytes before Tracks changed")
 	}
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		t.Fatal(err)
-	}
-	var out []byte
-	buf := make([]byte, 7)
-	for {
-		n, err := r.Read(buf)
-		out = append(out, buf[:n]...)
-		if err == io.EOF {
-			break
-		}
-	}
-	if len(out) != len(file) {
-		t.Fatalf("patched length %d, file %d", len(out), len(file))
-	}
-	diff := 0
-	for i := range out {
-		if out[i] != file[i] {
-			diff++
-		}
-	}
-	if diff != 2 {
-		t.Fatalf("changed bytes: %d, want 2 (TrackType of one track, FlagDefault of the other)", diff)
+	if !bytes.Equal(out[clusterOff:], file[clusterOff:]) {
+		t.Fatal("bytes from Cluster onward changed")
 	}
 
 	patched, err := hlParseMkv(bytes.NewReader(out))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(patched.tracks) != 1 || patched.tracks[0].Name != "Original" || !patched.tracks[0].Default {
-		t.Fatalf("after the patch only Original must be audio and default: %+v", patched.tracks)
+	if len(patched.tracks) != 2 {
+		t.Fatalf("all audio tracks must stay valid audio tracks: got %d (%+v)", len(patched.tracks), patched.tracks)
 	}
+	if patched.tracks[0].Number != 3 || patched.tracks[0].Name != "Original" || !patched.tracks[0].Default {
+		t.Fatalf("first audio track must be Original and default: %+v", patched.tracks[0])
+	}
+	if patched.tracks[1].Number != 2 || patched.tracks[1].Name != "DVO - Кубик в Кубе" || patched.tracks[1].Default {
+		t.Fatalf("second audio track must be DVO and non-default: %+v", patched.tracks[1])
+	}
+}
+
+// Choosing a track that is already first and the only default produces no patches at all.
+func TestHomelabMkvAlreadyFirstNoOp(t *testing.T) {
+	file := testMkv()
+	hdr, err := hlParseMkv(bytes.NewReader(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patches, chosen := hdr.patches(settings.HomelabAudioChoice{Tracks: []settings.HomelabAudioPref{{Name: "Кубик в Кубе", Lang: "rus"}}}, "e1.mkv")
+	if len(patches) != 0 || chosen != 0 {
+		t.Fatalf("already first & default: got patches=%d chosen=%d, want 0", len(patches), chosen)
+	}
+}
+
+// When Tracks has a CRC-32 element, rewriting Tracks updates the CRC-32 to match the new body.
+func TestHomelabMkvCRC32Updated(t *testing.T) {
+	tracksBody := ebmlCRC32(
+		ebml(idEntry, ebmlUint(idNumber, 1), ebmlUint(idType, 1), ebml(idCodec, []byte("V_MPEG4/ISO/AVC"))),
+		ebml(idEntry, ebmlUint(idNumber, 2), ebmlUint(idType, 2), ebml(idCodec, []byte("A_EAC3")),
+			ebml(idName, []byte("Dub")), ebml(idLang, []byte("rus"))),
+		ebml(idEntry, ebmlUint(idNumber, 3), ebmlUint(idType, 2), ebml(idCodec, []byte("A_EAC3")),
+			ebmlUint(idDefault, 0), ebml(idName, []byte("Original")), ebml(idLang, []byte("eng"))),
+	)
+	segment := ebml(idSegment, testInfo(), ebml(idTracks, tracksBody), ebml(idCluster, make([]byte, 64)))
+	file := append(ebml(idEBML, []byte{0x42, 0x86, 0x81, 0x01}), segment...)
+
+	hdr, err := hlParseMkv(bytes.NewReader(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patches, chosen := hdr.patches(prefs([2]string{"Original", "eng"}), "e1.mkv")
+	if chosen != 3 || len(patches) == 0 {
+		t.Fatalf("chosen=%d patches=%d", chosen, len(patches))
+	}
+	out := applyTestPatches(t, file, patches)
+	patched, err := hlParseMkv(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patched.tracks) != 2 || patched.tracks[0].Number != 3 || !patched.tracks[0].Default || patched.tracks[1].Default {
+		t.Fatalf("unexpected tracks after CRC patch: %+v", patched.tracks)
+	}
+	// Verify CRC-32 inside Tracks matches IEEE CRC-32 over the rest of Tracks body.
+	e, ok := hlBufElem(patched.tracksBody, 0)
+	if !ok || e.id != mkvCRC32 || e.size != 4 {
+		t.Fatalf("expected CRC-32 first child in Tracks, got %+v", e)
+	}
+	gotCRC := binary.LittleEndian.Uint32(patched.tracksBody[e.data:e.next])
+	wantCRC := crc32.ChecksumIEEE(patched.tracksBody[e.next:])
+	if gotCRC != wantCRC {
+		t.Fatalf("CRC-32 mismatch: got 0x%08x, want 0x%08x", gotCRC, wantCRC)
+	}
+}
+
+// When multiple audio tracks omit FlagDefault (needing +6B total) or cross a 1-byte->2-byte VINT size boundary,
+// growth is absorbed into the adjacent sibling Void after Tracks while keeping Cluster offset unchanged.
+func TestHomelabMkvAbsorbsTrailingVoid(t *testing.T) {
+	// Make track 2 body 125 bytes so adding 3 bytes (FlagDefault=0) crosses 127 and grows its VINT header 1->2 bytes (+4B).
+	longName := bytes.Repeat([]byte("a"), 102)
+	t2 := ebml(idEntry, ebmlUint(idNumber, 2), ebmlUint(idType, 2), ebml(idCodec, []byte("A_EAC3")),
+		ebml(idName, longName), ebml(idLang, []byte("rus")))
+	t3 := ebml(idEntry, ebmlUint(idNumber, 3), ebmlUint(idType, 2), ebml(idCodec, []byte("A_EAC3")),
+		ebml(idName, []byte("LostFilm")), ebml(idLang, []byte("rus")))
+	t4 := ebml(idEntry, ebmlUint(idNumber, 4), ebmlUint(idType, 2), ebml(idCodec, []byte("A_EAC3")),
+		ebml(idName, []byte("Original")), ebml(idLang, []byte("eng")))
+	tracks := ebml(idTracks,
+		ebml(idEntry, ebmlUint(idNumber, 1), ebmlUint(idType, 1)),
+		t2, t3, t4,
+	)
+	trailingVoid, ok := hlMakeVoid(256)
+	if !ok {
+		t.Fatal("hlMakeVoid failed")
+	}
+	cluster := ebml(idCluster, []byte("cluster-payload-must-not-move"))
+	segment := ebml(idSegment, testInfo(), tracks, trailingVoid, cluster)
+	file := append(ebml(idEBML, []byte{0x42, 0x86, 0x81, 0x01}), segment...)
+	clusterOff := bytes.Index(file, idCluster)
+
+	hdr, err := hlParseMkv(bytes.NewReader(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patches, chosen := hdr.patches(prefs([2]string{"Original", "eng"}), "e1.mkv")
+	if chosen != 4 || len(patches) == 0 {
+		t.Fatalf("chosen=%d patches=%d", chosen, len(patches))
+	}
+	out := applyTestPatches(t, file, patches)
+	if !bytes.Equal(out[clusterOff:], file[clusterOff:]) {
+		t.Fatal("Cluster bytes or offset changed")
+	}
+	patched, err := hlParseMkv(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patched.tracks) != 3 {
+		t.Fatalf("got %d tracks", len(patched.tracks))
+	}
+	if patched.tracks[0].Number != 4 || !patched.tracks[0].Default {
+		t.Fatalf("first track should be #4 default: %+v", patched.tracks[0])
+	}
+	if patched.tracks[1].Default || patched.tracks[2].Default {
+		t.Fatalf("other tracks should have FlagDefault=0: %+v", patched.tracks[1:])
+	}
+}
+
+// Even without any Void padding and with multiple tracks omitting FlagDefault, reordering still succeeds
+// without changing the file size; FlagEnabled=0 on chosen and FlagForced=1 on others are also normalized.
+func TestHomelabMkvNoVoidFallbackAndFlags(t *testing.T) {
+	tracks := ebml(idTracks,
+		ebml(idEntry, ebmlUint(idNumber, 1), ebmlUint(idType, 1)),
+		ebml(idEntry, ebmlUint(idNumber, 2), ebmlUint(idType, 2), ebmlUint(idForced, 1),
+			ebml(idName, []byte("Dub")), ebml(idLang, []byte("rus"))),
+		ebml(idEntry, ebmlUint(idNumber, 3), ebmlUint(idType, 2), ebmlUint(idEnabled, 0),
+			ebml(idName, []byte("Original")), ebml(idLang, []byte("eng"))),
+	)
+	segment := ebml(idSegment, tracks, ebml(idCluster, make([]byte, 32)))
+	file := append(ebml(idEBML, []byte{0x42, 0x86, 0x81, 0x01}), segment...)
+	clusterOff := bytes.Index(file, idCluster)
+
+	hdr, err := hlParseMkv(bytes.NewReader(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patches, chosen := hdr.patches(prefs([2]string{"Original", "eng"}), "e1.mkv")
+	if chosen != 3 || len(patches) == 0 {
+		t.Fatalf("chosen=%d patches=%d", chosen, len(patches))
+	}
+	out := applyTestPatches(t, file, patches)
+	if !bytes.Equal(out[clusterOff:], file[clusterOff:]) {
+		t.Fatal("Cluster changed")
+	}
+	patched, err := hlParseMkv(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patched.tracks) != 2 || patched.tracks[0].Number != 3 || !patched.tracks[0].enabled {
+		t.Fatalf("chosen track should be first and enabled: %+v", patched.tracks)
+	}
+	if patched.tracks[1].Number != 2 || patched.tracks[1].forced {
+		t.Fatalf("non-chosen track should not stay forced: %+v", patched.tracks[1])
+	}
+}
+
+// Concurrent calls to hdr.patches must not mutate shared header state.
+func TestHomelabMkvPatchesConcurrent(t *testing.T) {
+	file := testMkv()
+	hdr, err := hlParseMkv(bytes.NewReader(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				p, chosen := hdr.patches(prefs([2]string{"Original", "eng"}), "e1.mkv")
+				if chosen != 3 || len(p) == 0 {
+					t.Errorf("unexpected chosen=%d patches=%d", chosen, len(p))
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // an MKV header with a video track and these audio tracks ({name, language}), in this order
