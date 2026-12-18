@@ -29,6 +29,9 @@ FROM --platform=$BUILDPLATFORM golang:1.27.1-alpine AS builder
 
 WORKDIR /opt/src
 
+# Avoid blackholed proxy.golang.org Google IPv4s from RU servers (7+ min timeouts); fall back to proxy.golang.org/direct.
+ENV GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct
+
 # Separate dependency download layer with BuildKit cache: only re-runs when go.mod/go.sum change.
 COPY ./server/go.mod ./server/go.sum ./server/
 RUN --mount=type=cache,target=/go/pkg/mod \
