@@ -1,0 +1,71 @@
+# syntax=docker/dockerfile:1.7
+# homelab: fast cached build for homelab deploy (see HOMELAB.md).
+# Upstream Dockerfile stays untouched so upstream merges never conflict.
+
+### FRONT BUILD START ###
+FROM --platform=$BUILDPLATFORM node:16-alpine AS front
+
+WORKDIR /app
+
+ARG REACT_APP_SERVER_HOST='.'
+ARG REACT_APP_TMDB_API_KEY=''
+ARG PUBLIC_URL=''
+
+ENV REACT_APP_SERVER_HOST=$REACT_APP_SERVER_HOST
+ENV REACT_APP_TMDB_API_KEY=$REACT_APP_TMDB_API_KEY
+ENV PUBLIC_URL=$PUBLIC_URL
+
+COPY ./web/package.json ./web/yarn.lock ./
+RUN --mount=type=cache,target=/usr/local/share/.cache/yarn \
+    yarn install --frozen-lockfile --prefer-offline
+
+COPY ./web .
+RUN yarn run build
+### FRONT BUILD END ###
+
+
+### BUILD TORRSERVER START ###
+FROM --platform=$BUILDPLATFORM golang:1.27.1-alpine AS builder
+
+WORKDIR /opt/src
+
+# Separate dependency download layer with BuildKit cache: only re-runs when go.mod/go.sum change.
+COPY ./server/go.mod ./server/go.sum ./server/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    cd server && go mod download
+
+COPY ./gen_web.go ./
+COPY --from=front /app/build ./web/build
+COPY ./server ./server
+
+ARG TARGETARCH
+ARG VERSION=homelab
+
+ENV GOARCH=$TARGETARCH
+ENV CGO_ENABLED=0
+
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go run gen_web.go \
+    && cd server \
+    && go build -ldflags "-s -w -checklinkname=0 -X server/version.Version=${VERSION}" -o /opt/src/torrserver ./cmd
+### BUILD TORRSERVER END ###
+
+
+### BUILD MAIN IMAGE START ###
+FROM alpine
+
+ENV TS_CONF_PATH="/opt/ts/config"
+ENV TS_LOG_PATH="/opt/ts/log"
+ENV TS_TORR_DIR="/opt/ts/torrents"
+ENV TS_PORT=8090
+ENV GODEBUG=madvdontneed=1
+
+# Install ffmpeg before copying the binary so this layer stays cached across code-only rebuilds.
+RUN apk add --no-cache ffmpeg
+
+COPY --from=builder /opt/src/torrserver /usr/bin/torrserver
+COPY ./docker-entrypoint.sh /docker-entrypoint.sh
+
+CMD /docker-entrypoint.sh
+### BUILD MAIN IMAGE END ###
